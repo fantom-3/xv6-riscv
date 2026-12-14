@@ -689,9 +689,11 @@ skipelem(char *path, char *name)
 // path element into name, which must have room for DIRSIZ bytes.
 // Must be called inside a transaction since it calls iput().
 static struct inode *
-namex(char *path, int nameiparent, char *name)
+namex(char *path, int parent, int follow_last, char *name)
 {
   struct inode *ip, *next;
+  char target[MAXPATH], expanded[MAXPATH];
+  int links = 0;
 
   if (*path == '/')
     ip = iget(ROOTDEV, ROOTINO);
@@ -699,28 +701,68 @@ namex(char *path, int nameiparent, char *name)
     ip = idup(myproc()->cwd);
 
   while ((path = skipelem(path, name)) != 0) {
+    int last = *path == '\0';
+
     ilock(ip);
-    if (ip->type != T_DIR) {
+    if (ip->type != T_DIR || ip->nlink == 0) {
       iunlockput(ip);
       return 0;
     }
-    if (ip->nlink == 0) {
-      iunlockput(ip);
-      return 0;
-    }
-    if (nameiparent && *path == '\0') {
-      // Stop one level early.
+    if (last && parent && !follow_last) {
       iunlock(ip);
       return ip;
     }
-    if ((next = dirlookup(ip, name, 0)) == 0) {
-      iunlockput(ip);
+
+    next = dirlookup(ip, name, 0);
+    iunlock(ip);
+    if (next == 0) {
+      if (last && parent)
+        return ip;
+      iput(ip);
       return 0;
     }
-    iunlockput(ip);
+
+    if (!last || follow_last) {
+      ilock(next);
+      if (next->type == T_SYMLINK) {
+        uint size = next->size;
+        uint suffix = strlen(path);
+
+        if (++links > 10 || size < 2 || size > sizeof(target) ||
+            (suffix != 0 && size + suffix + 1 > sizeof(expanded)) ||
+            readi(next, 0, (uint64)target, 0, size) != (int)size ||
+            target[size - 1] != '\0') {
+          iunlockput(next);
+          iput(ip);
+          return 0;
+        }
+        iunlockput(next);
+
+        if (suffix != 0) {
+          memmove(expanded + size, path, suffix + 1);
+          target[size - 1] = '/';
+        }
+        memmove(expanded, target, size);
+
+        if (target[0] == '/') {
+          iput(ip);
+          ip = iget(ROOTDEV, ROOTINO);
+        }
+        path = expanded;
+        continue;
+      }
+      iunlock(next);
+    }
+
+    if (last && parent) {
+      iput(next);
+      return ip;
+    }
+    iput(ip);
     ip = next;
   }
-  if (nameiparent) {
+
+  if (parent) {
     iput(ip);
     return 0;
   }
@@ -731,11 +773,24 @@ struct inode *
 namei(char *path)
 {
   char name[DIRSIZ];
-  return namex(path, 0, name);
+  return namex(path, 0, 1, name);
+}
+
+struct inode *
+nameinofollow(char *path)
+{
+  char name[DIRSIZ];
+  return namex(path, 0, 0, name);
 }
 
 struct inode *
 nameiparent(char *path, char *name)
 {
-  return namex(path, 1, name);
+  return namex(path, 1, 0, name);
+}
+
+struct inode *
+nameiparentfollow(char *path, char *name)
+{
+  return namex(path, 1, 1, name);
 }
